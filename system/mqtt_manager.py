@@ -6,6 +6,7 @@ Responsibilities:
 - subscribe to the wheelchair command topic
 - receive command messages
 - publish log messages
+- publish file contents (for remote log download)
 - report MQTT connection state
 
 This module does NOT interpret commands.
@@ -21,6 +22,7 @@ When run directly:
 """
 
 import binascii
+import json
 import ssl
 from time import sleep_ms
 
@@ -31,16 +33,15 @@ from umqtt.simple import MQTTClient  # type: ignore
 # SETTINGS
 # ============================================================
 
-MQTT_HOST = "db20b5685311422ebaec44a84fcd7036.s1.eu.hivemq.cloud"
-MQTT_PORT = 8883
-
-MQTT_USER = "wheelchair-pico"
-
-# Put your current HiveMQ password here.
-MQTT_PASSWORD = "jufxi8-tatqec-baThox"
+# Broker address and credentials live in mqtt.json on the Pico
+# (see mqtt.example.json). The repository is public, so they must
+# never be committed.
+MQTT_CONFIG_FILE = "mqtt.json"
+MQTT_DEFAULT_PORT = 8883
 
 MQTT_LOG_TOPIC = b"wheelchair/logs"
 MQTT_COMMAND_TOPIC = b"wheelchair/command"
+MQTT_FILE_TOPIC = b"wheelchair/file"
 
 MQTT_KEEPALIVE = 60
 
@@ -103,6 +104,25 @@ def set_command_callback(callback):
 
 
 # ============================================================
+# CONFIGURATION
+# ============================================================
+def load_config():
+    """
+    Read mqtt.json: {"host": ..., "port": 8883, "user": ..., "password": ...}
+
+    Raises an exception if the file is missing or incomplete.
+    """
+    with open(MQTT_CONFIG_FILE, "r") as file:
+        config = json.load(file)
+
+    for key in ("host", "user", "password"):
+        if not config.get(key):
+            raise ValueError(f"{MQTT_CONFIG_FILE} has no '{key}'")
+
+    return config
+
+
+# ============================================================
 # CONNECTION
 # ============================================================
 def connect(log=print):
@@ -121,6 +141,7 @@ def connect(log=print):
     mqtt_client = None
 
     try:
+        config = load_config()
         client_id = binascii.hexlify(machine.unique_id())
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
@@ -129,10 +150,10 @@ def connect(log=print):
         context.verify_mode = ssl.CERT_NONE
         client = MQTTClient(
             client_id=client_id,
-            server=MQTT_HOST,
-            port=MQTT_PORT,
-            user=MQTT_USER,
-            password=MQTT_PASSWORD,
+            server=config["host"],
+            port=config.get("port", MQTT_DEFAULT_PORT),
+            user=config["user"],
+            password=config["password"],
             keepalive=MQTT_KEEPALIVE,
             ssl=context
         )
@@ -220,6 +241,32 @@ def send_log(message):
             MQTT_LOG_TOPIC,
             str(message).encode()
         )
+
+        return True
+    except Exception:  # noqa: BLE001
+        mqtt_client = None
+        mqtt_connected = False
+
+        return False
+
+
+# ============================================================
+# PUBLISH FILE CHUNK
+# ============================================================
+def send_file_chunk(text):
+    """
+    Publish one piece of a file to wheelchair/file.
+
+    Returns True on success, False otherwise (as send_log).
+    """
+    global mqtt_client
+    global mqtt_connected
+
+    if not is_connected():
+        return False
+
+    try:
+        mqtt_client.publish(MQTT_FILE_TOPIC, text.encode())  # type: ignore
 
         return True
     except Exception:  # noqa: BLE001

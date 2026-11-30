@@ -4,8 +4,8 @@ Wi-Fi manager.
 Responsibilities:
 - load known Wi-Fi networks from wifi.json
 - save Wi-Fi networks to wifi.json
-- add or update a saved Wi-Fi network
-- connect to a known Wi-Fi network
+- add, update or remove a saved Wi-Fi network
+- connect to a known Wi-Fi network that is in range
 - report current Wi-Fi status
 
 This module knows nothing about MQTT, commands, LEDs,
@@ -117,9 +117,88 @@ def add_network(ssid, password):
     return save_networks(networks)
 
 
+def remove_network(ssid):
+    """
+    Remove a saved Wi-Fi network.
+
+    Returns True if it was found and the file saved.
+    """
+    networks = load_networks()
+    kept = [
+        entry for entry in networks
+        if not (isinstance(entry, dict) and entry.get("ssid") == ssid)
+    ]
+
+    if len(kept) == len(networks):
+        return False
+
+    return save_networks(kept)
+
+
+def saved_ssids():
+    """Return the saved SSIDs in file order. Passwords are never returned."""
+    return [
+        entry.get("ssid") for entry in load_networks()
+        if isinstance(entry, dict) and entry.get("ssid")
+    ]
+
+
 # ============================================================
 # CONNECTION
 # ============================================================
+def scan_visible(log=print):
+    """
+    Return {ssid: strongest RSSI in dBm} for the networks in range.
+
+    Returns None if the scan failed or found nothing at all, which
+    on the CYW43 can also mean the chip was not ready yet.
+    """
+    try:
+        results = wlan.scan()  # type: ignore
+    except Exception as error:  # noqa: BLE001
+        log(f"Wi-Fi scan failed: {error}")
+        return None
+
+    visible = {}
+
+    for result in results:
+        try:
+            ssid = result[0].decode()
+        except Exception:  # noqa: BLE001
+            continue
+
+        rssi = result[3]
+
+        if ssid and (ssid not in visible or rssi > visible[ssid]):
+            visible[ssid] = rssi
+
+    if not visible:
+        log("Wi-Fi scan found no networks.")
+        return None
+
+    return visible
+
+
+def choose_candidates(networks, visible):
+    """
+    Saved networks worth trying, best first.
+
+    With a scan result: only networks in range, strongest signal
+    first. Without one: all saved networks in file order (the old
+    behaviour), so a failed scan never prevents connecting.
+    """
+    candidates = [
+        entry for entry in networks
+        if isinstance(entry, dict) and entry.get("ssid")
+    ]
+
+    if visible is None:
+        return candidates
+
+    candidates = [entry for entry in candidates if entry["ssid"] in visible]
+    candidates.sort(key=lambda entry: visible[entry["ssid"]], reverse=True)
+
+    return candidates
 def connect(log=print):
     """
     Try each configured Wi-Fi network.
@@ -155,29 +234,32 @@ def connect(log=print):
 
         return True
 
-    # Perform a scan before connecting.
+    # Scan before connecting.
     #
-    # On the Pico 2 W this also gives the CYW43 Wi-Fi
+    # Only saved networks that are actually in range are tried,
+    # strongest first. Previously every saved network was tried in
+    # turn with a 10 s timeout each, so many saved networks meant
+    # a long wait.
+    #
+    # On the Pico 2 W the scan also gives the CYW43 Wi-Fi
     # subsystem an opportunity to finish initialising before
     # wlan.connect() is called.
-    try:
-        log("Scanning for Wi-Fi networks.")
+    log("Scanning for Wi-Fi networks.")
 
-        wlan.scan()
-    except Exception as error:  # noqa: BLE001
-        log(f"Initial Wi-Fi scan failed: {error}")
+    visible = scan_visible(log)
+    candidates = choose_candidates(networks, visible)
 
-    for entry in networks:
-        if not isinstance(entry, dict):
-            continue
+    if visible is not None:
+        log(f"{len(candidates)} saved network(s) in range.")
 
-        ssid = entry.get("ssid")
+    for entry in candidates:
+        ssid = entry["ssid"]
         password = entry.get("password", "")
 
-        if not ssid:
-            continue
-
-        log(f"Trying Wi-Fi: {ssid}")
+        if visible is not None:
+            log(f"Trying Wi-Fi: {ssid} ({visible[ssid]} dBm)")
+        else:
+            log(f"Trying Wi-Fi: {ssid}")
 
         # Disconnect from any previous failed attempt.
         try:
@@ -213,6 +295,15 @@ def connect(log=print):
     log("Could not connect to any configured Wi-Fi network.")
 
     return False
+
+
+def disconnect():
+    """Disconnect and switch the Wi-Fi radio off."""
+    if wlan is None:
+        return
+
+    wlan.disconnect()
+    wlan.active(False)
 
 
 # ============================================================

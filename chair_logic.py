@@ -12,6 +12,7 @@ Calibrate IMU only when wheelchair is LEVEL and STILL.
 from time import sleep_ms, ticks_diff, ticks_ms, ticks_us
 
 import framebuf
+import gc
 import network
 from machine import ADC, I2C, PWM, Pin, disable_irq, enable_irq
 
@@ -67,6 +68,8 @@ _imu_ok = False
 _imu_last_sample = 0
 _imu_last_good_sample = None
 _imu_error = None
+_imu_accel = (0.0, 0.0, 0.0)   # last raw sample, sensor frame, m/s^2
+_imu_gyro = (0.0, 0.0, 0.0)    # last raw sample, sensor frame, rad/s
 
 def signed16(hi, lo):
     v = (hi << 8) | lo
@@ -198,7 +201,7 @@ def imu_configure():
 def imu_update(now, drive_idle):
     """Track the gravity direction with gyro rotation while moving."""
     global _imu_filtered, _imu_pitch_deg, _imu_ok, _imu_error
-    global _imu_last_sample, _imu_last_good_sample
+    global _imu_last_sample, _imu_last_good_sample, _imu_accel, _imu_gyro
     if _imu_basis is None or _imu_gyro_bias is None:
         return _imu_pitch_deg
     if ticks_diff(now, _imu_last_sample) < IMU_SAMPLE_INTERVAL_MS:
@@ -216,6 +219,7 @@ def imu_update(now, drive_idle):
         _imu_error = repr(exc)
         return _imu_pitch_deg
     _imu_last_good_sample = now
+    _imu_accel, _imu_gyro = accel, gyro
 
     gravity = _imu_filtered
     if gravity is not None:
@@ -1005,7 +1009,53 @@ def update_display_state(state, now, mode=None, speed=None, y=None):
 
 
 # ============================================================
-# 10. SUPERVISOR COMPATIBILITY + SAFE CONTROL LOOP
+# 10. FLIGHT RECORDER ROWS -- one CSV row per sample, no hardware writes
+# ============================================================
+# Rows are passed to the supervisor's record() callback, which
+# stores them on flash. Sampling is faster while driving.
+RECORD_INTERVAL_MS = 200
+RECORD_IDLE_INTERVAL_MS = 2000
+RAD_TO_DEG = 180.0 / pi
+
+RECORD_HEADER = (
+    't_ms,x,y,mode,gp4,gp7,speed,gp2,gp19,stick,selected,state,'
+    'reed,handbrake,rev_pin,v_front,v_rear,servo_us,'
+    'rpm_fr,rpm_br,rpm_fl,rpm_bl,kmh,'
+    'ax,ay,az,gx,gy,gz,pitch,imu_ok,loop_max_ms,mem_kb'
+)
+
+
+def pwm_voltage(pwm):
+    return pwm.duty_u16() * PICO_PWM_VOLTAGE / 65535
+
+
+def record_row(now, x, y, mode, speed, speed_pins, direction,
+               selected_direction, direction_state, loop_max_ms):
+    """Actual output levels are read back from the hardware."""
+    ax, ay, az = _imu_accel
+    gx, gy, gz = (g * RAD_TO_DEG for g in _imu_gyro)
+    return (
+        '{},{},{},{},{},{},{},{},{},{},{},{},'
+        '{},{},{},{:.2f},{:.2f},{},'
+        '{:.1f},{:.1f},{:.1f},{:.1f},{:.1f},'
+        '{:.2f},{:.2f},{:.2f},{:.1f},{:.1f},{:.1f},{:.1f},{},{},{}'
+    ).format(
+        now, x, y, mode, mode_gp4.value(), mode_gp7.value(),
+        speed, speed_pins[0], speed_pins[1],
+        direction, selected_direction, direction_state,
+        read_reed_switch(), int(handbrake_active_since is not None),
+        reverse_pin.value(),
+        pwm_voltage(motor_FR), pwm_voltage(motor_BR),
+        round(servo_current_us) if servo_enabled else 0,
+        hall_rpm[0], hall_rpm[1], hall_rpm[2], hall_rpm[3], SPEED_KMH,
+        ax, ay, az, gx, gy, gz,
+        get_pitch_degrees(), int(imu_is_healthy()),
+        loop_max_ms, gc.mem_free() // 1024,
+    )
+
+
+# ============================================================
+# 11. SUPERVISOR COMPATIBILITY + SAFE CONTROL LOOP
 # ============================================================
 _i2c = None
 _oled = None
@@ -1030,7 +1080,7 @@ def stop_outputs():
     handbrake_pwm.duty_u16(0)
 
 
-def run(stop_requested=None, log=print):
+def run(stop_requested=None, log=print, record=None):
     global _i2c, _oled, servo_current_us
     global servo_last_active_ms, servo_last_update_ms
     global _display_last_mode, _display_last_speed
@@ -1050,6 +1100,8 @@ def run(stop_requested=None, log=print):
 
     last_display_ms = ticks_ms() - DISPLAY_INTERVAL_MS
     last_log_ms = ticks_ms()
+    last_record_ms = ticks_ms() - RECORD_IDLE_INTERVAL_MS
+    loop_max_ms = 0
     previous_mode = None
     previous_speed_pins = None
     state = DisplayState()
@@ -1257,7 +1309,24 @@ def run(stop_requested=None, log=print):
                 )
                 last_log_ms = now
 
-            remaining = LOOP_PERIOD_MS - ticks_diff(ticks_ms(), loop_start)
+            if record is not None:
+                idle = drive_idle and SPEED_KMH == 0.0 and x_percent == 0.0
+                interval = RECORD_IDLE_INTERVAL_MS if idle else RECORD_INTERVAL_MS
+                if ticks_diff(now, last_record_ms) >= interval:
+                    try:
+                        record(record_row(
+                            now, x, y, mode, speed, speed_pins, direction,
+                            selected_direction, direction_state, loop_max_ms))
+                    except Exception as exc:  # noqa: BLE001
+                        # Recording is diagnostics only; never stop driving.
+                        log(f'Recording disabled: {exc!r}')
+                        record = None
+                    last_record_ms = now
+                    loop_max_ms = 0
+
+            elapsed = ticks_diff(ticks_ms(), loop_start)
+            loop_max_ms = max(loop_max_ms, elapsed)
+            remaining = LOOP_PERIOD_MS - elapsed
             if remaining > 0:
                 sleep_ms(remaining)
     finally:
