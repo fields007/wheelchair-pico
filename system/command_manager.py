@@ -28,6 +28,7 @@ and remove it using:
 
 Supported commands:
 
+    help
     status
     check-update
     update
@@ -35,7 +36,13 @@ Supported commands:
     reboot
     logs-on
     logs-off
+    files
+    send-file|NAME
+    mark|TEXT
+    wifi-list
+    wifi-off
     add-wifi|SSID|PASSWORD
+    remove-wifi|SSID
 
 When imported:
     Nothing happens automatically.
@@ -56,6 +63,31 @@ COMMAND_REBOOT = "reboot"
 COMMAND_LOGS_ON = "logs-on"
 COMMAND_LOGS_OFF = "logs-off"
 COMMAND_ADD_WIFI = "add-wifi"
+COMMAND_HELP = "help"
+COMMAND_FILES = "files"
+COMMAND_SEND_FILE = "send-file"
+COMMAND_MARK = "mark"
+COMMAND_WIFI_LIST = "wifi-list"
+COMMAND_WIFI_OFF = "wifi-off"
+COMMAND_REMOVE_WIFI = "remove-wifi"
+
+# Shown by the help command.
+HELP_TEXT = (
+    "help - this list",
+    "status - version, network, boot, flash, recorder",
+    "check-update - compare installed and GitHub version",
+    "update - install chair_logic.py from GitHub and reboot",
+    "rollback - restore the previous chair_logic.py and reboot",
+    "reboot - restart the Pico",
+    "logs-on / logs-off - live telemetry on wheelchair/logs",
+    "files - list files on the Pico and free space",
+    "send-file|NAME - publish a .csv/.log/.txt file on wheelchair/file",
+    "mark|TEXT - write a marker into the logs",
+    "wifi-list - saved Wi-Fi networks",
+    "wifi-off - disconnect MQTT and switch Wi-Fi off",
+    "add-wifi|SSID|PASSWORD - save a Wi-Fi network",
+    "remove-wifi|SSID - delete a saved Wi-Fi network",
+)
 
 
 # ============================================================
@@ -116,10 +148,35 @@ def parse(command_text):
         COMMAND_REBOOT,
         COMMAND_LOGS_ON,
         COMMAND_LOGS_OFF,
+        COMMAND_HELP,
+        COMMAND_FILES,
+        COMMAND_WIFI_LIST,
+        COMMAND_WIFI_OFF,
     )
 
     if command_text in simple_commands:
         return {"command": command_text}
+
+    # --------------------------------------------------------
+    # ONE-ARGUMENT COMMANDS: name|argument
+    # --------------------------------------------------------
+    # The argument may contain spaces and "|" characters.
+    one_argument_commands = (
+        (COMMAND_SEND_FILE, "name"),
+        (COMMAND_MARK, "text"),
+        (COMMAND_REMOVE_WIFI, "ssid"),
+    )
+
+    for name, key in one_argument_commands:
+        prefix = name + "|"
+
+        if command_text.startswith(prefix):
+            argument = command_text[len(prefix):]
+
+            if not argument:
+                return None
+
+            return {"command": name, key: argument}
 
     # --------------------------------------------------------
     # ADD WIFI
@@ -291,6 +348,15 @@ def describe(command):
     if command_name == COMMAND_ADD_WIFI:
         return "Add Wi-Fi network '{}'".format(command.get("ssid", ""))
 
+    if command_name == COMMAND_REMOVE_WIFI:
+        return "Remove Wi-Fi network '{}'".format(command.get("ssid", ""))
+
+    if command_name == COMMAND_SEND_FILE:
+        return "Send file '{}'".format(command.get("name", ""))
+
+    if command_name == COMMAND_MARK:
+        return "Mark: {}".format(command.get("text", ""))
+
     return command_name
 
 
@@ -397,6 +463,13 @@ def self_test():
         ("reboot", COMMAND_REBOOT),
         ("logs-on", COMMAND_LOGS_ON),
         ("logs-off", COMMAND_LOGS_OFF),
+        ("help", COMMAND_HELP),
+        ("files", COMMAND_FILES),
+        ("wifi-list", COMMAND_WIFI_LIST),
+        ("wifi-off", COMMAND_WIFI_OFF),
+        ("send-file|data3.csv", COMMAND_SEND_FILE),
+        ("mark|chair stopped | after puddle", COMMAND_MARK),
+        ("remove-wifi|Old Network", COMMAND_REMOVE_WIFI),
     )
 
     for text, expected in tests:
@@ -449,7 +522,11 @@ def self_test():
         "logs-on-now",
         "add-wifi",
         "add-wifi|",
-        "add-wifi||password"
+        "add-wifi||password",
+        "send-file|",
+        "mark|",
+        "remove-wifi|",
+        "send-file",
     )
 
     for text in invalid_commands:

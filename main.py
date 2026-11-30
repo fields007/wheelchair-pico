@@ -49,14 +49,20 @@ Successful connection display:
 
 REMOTE COMMANDS
 ---------------
-status
-check-update
-update
-rollback
-reboot
-logs-on
-logs-off
-add-wifi|SSID|PASSWORD
+Send "help" for the list (command_manager.HELP_TEXT).
+
+Every command stops the chair control loop while it runs. When
+control resumes, a new drive direction is only selected once the
+wheels have stopped, so a command sent while driving makes the
+chair coast to a stop. Send commands while the chair is parked.
+
+LOGS ON FLASH
+-------------
+maintenance.log, maintenance.old.log
+    Events (boots with reset cause, network, commands, errors
+    with full traceback). Lines start with [boot seconds].
+data0.csv ... dataN.csv
+    Flight recorder ring buffer, see system/recorder.py.
 
 GPIO
 ----
@@ -75,6 +81,7 @@ Network connection operations are blocking and must only
 run while chair outputs are stopped.
 """
 
+import gc
 import os
 import sys
 from time import sleep_ms, ticks_diff, ticks_ms
@@ -82,16 +89,20 @@ from time import sleep_ms, ticks_diff, ticks_ms
 import machine
 from machine import I2C, Pin
 
-from system import command_manager, mqtt_manager, updater, wifi_manager
+from system import command_manager, mqtt_manager, recorder, updater, wifi_manager
 
 # ============================================================
 # SETTINGS
 # ============================================================
 LOG_FILE = "maintenance.log"
+LOG_OLD_FILE = "maintenance.old.log"
+LOG_FILE_MAX_BYTES = 64 * 1024
+MQTT_FILE_CHUNK_BYTES = 1024
+SENDABLE_SUFFIXES = (".csv", ".log", ".txt")
 RECONNECT_FILE = "reconnect_after_reboot.flag"
 MQTT_SERVICE_INTERVAL_MS = 200
 CONNECTION_RESULT_DISPLAY_MS = 5000
-EVENT_QUEUE_LIMIT = 20
+EVENT_QUEUE_LIMIT = 40
 
 pending_events = []
 pending_telemetry = None
@@ -555,22 +566,90 @@ recovery_error = None
 # ============================================================
 # LOCAL LOGGING
 # ============================================================
-def start_log():
+RESET_CAUSES = {
+    getattr(machine, name): name
+    for name in ("PWRON_RESET", "HARD_RESET", "WDT_RESET",
+                 "DEEPSLEEP_RESET", "SOFT_RESET")
+    if hasattr(machine, name)
+}
+
+
+def reset_cause():
     try:
-        with open(LOG_FILE, "a") as file:
-            file.write("\n==============================\n")
-            file.write("BOOT\n")
-    except Exception as error:  # noqa: BLE001
-        print("Could not open log:", error)
+        cause = machine.reset_cause()
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+    return RESET_CAUSES.get(cause, str(cause))
+
+
+def rotate_log_if_full():
+    """Keep one previous generation; the event log never exceeds 2x the limit."""
+    try:
+        size = os.stat(LOG_FILE)[6]
+    except OSError:
+        return
+
+    if size < LOG_FILE_MAX_BYTES:
+        return
+
+    try:
+        os.remove(LOG_OLD_FILE)
+    except OSError:
+        pass
+
+    os.rename(LOG_FILE, LOG_OLD_FILE)
+
+
+def log_prefix():
+    # Boot number and seconds since boot, to match the data files.
+    return f"[{recorder.boot_number} {ticks_ms() / 1000:.1f}s] "
+
+
+boot_reset_cause = "unknown"
+
+
+def start_log():
+    global boot_reset_cause
+
+    boot = recorder.start()
+    cause = reset_cause()
+    boot_reset_cause = cause
+
+    write_event_to_file("")
+    write_event_to_file(f"BOOT {boot}, reset cause: {cause}")
+    recorder.note(f"BOOT {boot}, reset cause: {cause}")
+
+    if not recorder.enabled:
+        write_event_to_file(recorder.describe())
 
 
 def write_event_to_file(message):
     try:
+        rotate_log_if_full()
+
         with open(LOG_FILE, "a") as file:
+            file.write(log_prefix())
             file.write(str(message))
             file.write("\n")
     except Exception as error:  # noqa: BLE001
         print("Could not write log event:", error)
+
+
+def write_exception_to_file(error):
+    """Store the full traceback; the one-line message is rarely enough."""
+    try:
+        with open(LOG_FILE, "a") as file:
+            file.write(log_prefix())
+            sys.print_exception(error, file)
+    except Exception as file_error:  # noqa: BLE001
+        print("Could not write traceback:", file_error)
+
+
+def note_event(message):
+    # Copy events into the data timeline, without blank or ==== lines.
+    if message and not message.startswith("="):
+        recorder.note(message)
 
 
 def local_event_log(message=""):
@@ -580,6 +659,8 @@ def local_event_log(message=""):
 
     write_event_to_file(message)
 
+    note_event(message)
+
 
 def event_log(message=""):
     message = str(message)
@@ -587,6 +668,8 @@ def event_log(message=""):
     print(message)
 
     write_event_to_file(message)
+
+    note_event(message)
 
     queue_event(message)
 
@@ -1007,6 +1090,177 @@ def report_status():
     if recovery_error is not None:
         event_log(f"Recovery reason: {recovery_error}")
 
+    event_log(
+        f"Boot {recorder.boot_number} (reset cause: {boot_reset_cause}), "
+        f"uptime {ticks_ms() // 1000} s"
+    )
+
+    try:
+        flash_kb = recorder.free_bytes() // 1024
+    except Exception:  # noqa: BLE001
+        flash_kb = "?"
+
+    gc.collect()
+    event_log(f"Flash free: {flash_kb} kB, RAM free: {gc.mem_free() // 1024} kB")
+    event_log(recorder.describe())
+
+
+# ============================================================
+# COMMAND REPLIES
+# ============================================================
+def reply(message):
+    """Answer a command over MQTT immediately, without filling the log files."""
+    message = str(message)
+
+    print(message)
+
+    if mqtt_is_connected():
+        mqtt_manager.send_log(message)
+
+
+def handle_help():
+    reply("Commands:\n" + "\n".join(command_manager.HELP_TEXT))
+
+
+def handle_files():
+    lines = []
+
+    try:
+        for name in sorted(os.listdir()):
+            try:
+                stat = os.stat(name)
+            except OSError:
+                continue
+
+            if stat[0] & 0x4000:
+                lines.append(f"{name}/")
+            else:
+                lines.append(f"{name}  {stat[6]} B")
+
+        lines.append(f"Free: {recorder.free_bytes() // 1024} kB")
+    except Exception as error:  # noqa: BLE001
+        lines.append(f"Could not list files: {error}")
+
+    lines.append(recorder.describe())
+
+    reply("\n".join(lines))
+
+
+def handle_send_file(command):
+    """
+    Publish a text file on wheelchair/file in chunks of whole lines.
+
+    On the Mac, start a subscriber that writes to a file, e.g.
+
+        mosquitto_sub <broker options> -t wheelchair/file > data3.csv
+
+    then send the command and stop the subscriber (Ctrl-C) when
+    "Sent data3.csv" appears on wheelchair/logs.
+
+    Each chunk is sent without its last newline, because
+    mosquitto_sub adds one after every message.
+    """
+    name = command.get("name", "")
+    suffix = name[name.rfind("."):]
+
+    if "/" in name or suffix not in SENDABLE_SUFFIXES:
+        event_log(f"send-file: only {', '.join(SENDABLE_SUFFIXES)} files in / can be sent.")
+        return
+
+    if not mqtt_is_connected():
+        event_log("send-file: MQTT is not connected.")
+        return
+
+    recorder.flush()
+
+    try:
+        size = os.stat(name)[6]
+    except OSError:
+        event_log(f"send-file: no such file: {name}")
+        return
+
+    event_log(f"Sending {name} ({size} B) on wheelchair/file.")
+
+    start = ticks_ms()
+    chunks = 0
+    complete = True
+
+    def send(chunk):
+        return mqtt_manager.send_file_chunk(chunk[:-1] if chunk.endswith("\n") else chunk)
+
+    try:
+        with open(name, "r") as file:
+            chunk = ""
+
+            for line in file:
+                if chunk and len(chunk) + len(line) > MQTT_FILE_CHUNK_BYTES:
+                    if not send(chunk):
+                        complete = False
+                        break
+
+                    chunks += 1
+                    chunk = ""
+
+                chunk += line
+
+            if complete and chunk:
+                complete = send(chunk)
+                chunks += 1
+    except Exception as error:  # noqa: BLE001
+        event_log(f"send-file failed: {error}")
+        return
+
+    seconds = ticks_diff(ticks_ms(), start) / 1000
+
+    if complete:
+        event_log(f"Sent {name}: {chunks} chunks in {seconds:.1f} s.")
+    else:
+        event_log(f"send-file: MQTT connection lost after {chunks} chunks.")
+
+
+def handle_mark(command):
+    event_log(f"MARK: {command.get('text', '')}")
+
+
+def handle_wifi_list():
+    try:
+        ssids = wifi_manager.saved_ssids()
+    except Exception as error:  # noqa: BLE001
+        reply(f"Could not read saved Wi-Fi networks: {error}")
+        return
+
+    lines = [f"Saved Wi-Fi networks: {len(ssids)}"]
+    lines.extend(f"{index + 1}: {ssid}" for index, ssid in enumerate(ssids))
+
+    reply("\n".join(lines))
+
+
+def handle_remove_wifi(command):
+    ssid = command.get("ssid")
+
+    try:
+        removed = wifi_manager.remove_network(ssid)
+    except Exception as error:  # noqa: BLE001
+        event_log(f"Could not remove Wi-Fi network '{ssid}': {error}")
+        return
+
+    if removed:
+        event_log(f"Removed Wi-Fi network: {ssid}")
+    else:
+        event_log(f"Wi-Fi network not found: {ssid}")
+
+
+def handle_wifi_off():
+    send_remote_now("Disconnecting MQTT and switching Wi-Fi off.")
+
+    clear_mqtt_queues()
+    mqtt_manager.disconnect()
+
+    try:
+        wifi_manager.disconnect()
+    except Exception as error:  # noqa: BLE001
+        local_event_log(f"Wi-Fi off failed: {error}")
+
 
 # ============================================================
 # CHECK UPDATE
@@ -1089,6 +1343,8 @@ def handle_update():
 
     local_event_log("Rebooting after update.")
 
+    recorder.close()
+
     sleep_ms(500)
 
     machine.reset()
@@ -1122,6 +1378,8 @@ def handle_rollback():
 
     local_event_log("Rebooting after rollback.")
 
+    recorder.close()
+
     sleep_ms(500)
 
     machine.reset()
@@ -1140,6 +1398,8 @@ def handle_reboot():
     display_status("REBOOTING")
 
     local_event_log("Rebooting.")
+
+    recorder.close()
 
     sleep_ms(500)
 
@@ -1182,6 +1442,20 @@ def process_pending_command():
         handle_rollback()
     elif command_name == command_manager.COMMAND_REBOOT:
         handle_reboot()
+    elif command_name == command_manager.COMMAND_HELP:
+        handle_help()
+    elif command_name == command_manager.COMMAND_FILES:
+        handle_files()
+    elif command_name == command_manager.COMMAND_SEND_FILE:
+        handle_send_file(command)
+    elif command_name == command_manager.COMMAND_MARK:
+        handle_mark(command)
+    elif command_name == command_manager.COMMAND_WIFI_LIST:
+        handle_wifi_list()
+    elif command_name == command_manager.COMMAND_REMOVE_WIFI:
+        handle_remove_wifi(command)
+    elif command_name == command_manager.COMMAND_WIFI_OFF:
+        handle_wifi_off()
     else:
         event_log("Unsupported command.")
 
@@ -1204,15 +1478,18 @@ def load_chair_logic():
         recovery_mode = False
         recovery_error = None
 
+        recorder.set_header(getattr(chair_logic, "RECORD_HEADER", ""))
+
         event_log("Chair logic loaded.")
 
         return True
     except Exception as error:  # noqa: BLE001
         chair_logic = None
         recovery_mode = True
-        recovery_error = (f"chair_logic import failed: {error}")
+        recovery_error = (f"chair_logic import failed: {error!r}")
 
         event_log(recovery_error)
+        write_exception_to_file(error)
 
         display_status("RECOVERY", "Logic load failed")
 
@@ -1355,20 +1632,30 @@ try:
         event_log("Starting wheelchair control.")
 
         try:
-            chair_logic.run( # type: ignore
-                stop_requested=supervisor_service,
-                log=chair_log
-            )
+            if hasattr(chair_logic, "RECORD_HEADER"):
+                chair_logic.run( # type: ignore
+                    stop_requested=supervisor_service,
+                    log=chair_log,
+                    record=recorder.write
+                )
+            else:
+                # chair_logic older than the flight recorder (e.g. after rollback).
+                chair_logic.run( # type: ignore
+                    stop_requested=supervisor_service,
+                    log=chair_log
+                )
         except KeyboardInterrupt:
             raise
         except Exception as error:  # noqa: BLE001
             stop_chair_outputs()
 
             recovery_mode = True
-            recovery_error = f"chair_logic runtime error: {error}"
+            recovery_error = f"chair_logic runtime error: {error!r}"
 
             event_log("")
             event_log(recovery_error)
+            write_exception_to_file(error)
+            recorder.flush()
             event_log("Entering recovery mode.")
 
             display_status("RECOVERY", "Runtime error")
@@ -1412,6 +1699,7 @@ try:
 # ============================================================
 except KeyboardInterrupt:
     stop_chair_outputs()
+    recorder.close()
 
     display_status("STOPPED", "KeyboardInterrupt")
 
@@ -1429,6 +1717,8 @@ except Exception as error:
     display_status("ERROR", "Supervisor failed")
 
     local_event_log("")
-    local_event_log(f"SUPERVISOR ERROR: {error}")
+    local_event_log(f"SUPERVISOR ERROR: {error!r}")
+    write_exception_to_file(error)
+    recorder.flush()
 
     raise
