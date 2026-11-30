@@ -1164,7 +1164,7 @@ def handle_send_file(command):
     suffix = name[name.rfind("."):]
 
     if "/" in name or suffix not in SENDABLE_SUFFIXES:
-        event_log("send-file: only .csv, .log and .txt files in / can be sent.")
+        event_log(f"send-file: only {', '.join(SENDABLE_SUFFIXES)} files in / can be sent.")
         return
 
     if not mqtt_is_connected():
@@ -1219,7 +1219,7 @@ def handle_send_file(command):
 
 
 def handle_mark(command):
-    event_log("MARK: " + command.get("text", ""))
+    event_log(f"MARK: {command.get('text', '')}")
 
 
 def handle_wifi_list():
