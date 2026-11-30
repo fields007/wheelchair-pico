@@ -172,7 +172,9 @@ def _parse_version(version):
         return None
 
     version = version.strip()
-    version = version.removeprefix("v")
+    # MicroPython has no str.removeprefix().
+    if version.startswith("v"):
+        version = version[1:]
 
     if not version:
         return None
